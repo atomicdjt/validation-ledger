@@ -29,6 +29,10 @@ Validation Ledger is an MIT-licensed, local-first workspace for product managers
 
 **Built by David Turner · [atomicdjt](https://github.com/atomicdjt)**
 
+## Review an evidence trail
+
+Open the live demo and follow the [reviewer quick start](docs/REVIEWER_QUICKSTART.md). Trace an example decision to a claim and its source excerpt, then inspect the counterevidence and try the documented integrity checks. This is a direct way to assess how the workspace preserves reasoning and handles disagreement.
+
 ## Product tour
 
 The workspace includes project and claim and assumption management, a source library, source-level evidence extraction, an evidence matrix, decision tracking, reporting, backup controls, and guided demo data.
