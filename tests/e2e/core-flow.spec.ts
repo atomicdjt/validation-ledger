@@ -103,7 +103,7 @@ test('creates a traceable source-to-decision workflow and exports a backup', asy
   expect((await download).suggestedFilename()).toMatch(/^validation-ledger-backup-/);
 });
 
-test('researcher exercise preserves exact support and counterevidence in a proposed decision', async ({ page }) => {
+test('researcher exercise withdraws supporting evidence and flags a proposed decision', async ({ page }) => {
   const claim = 'Small independent grocers will pay for a shared board that flags substitutions before packing.';
   const ownerA = 'I would pay for a shared board if it flags a substitution before packing. Last month, two shoppers arrived after we swapped an item without telling them. It has to take less than a minute per order.';
   const ownerB = 'We tried a substitution message for every item last month. Staff spent more time answering replies than packing, and I would not pay for another dashboard.';
@@ -119,6 +119,7 @@ test('researcher exercise preserves exact support and counterevidence in a propo
   await page.getByRole('button', { name: 'Add Claim' }).click();
 
   await addFictionalResearchEvidence(page, 'Fictional market owner A', ownerA, claim, 'Supports');
+  const supportSourceUrl = page.url();
   await addFictionalResearchEvidence(page, 'Fictional market owner B', ownerB, claim, 'Contradicts');
   await page.getByRole('link', { name: /Claims/ }).click();
   await expect(page.getByText('mixed', { exact: true })).toBeVisible();
@@ -140,6 +141,14 @@ test('researcher exercise preserves exact support and counterevidence in a propo
   await expect(page.getByText('proposed', { exact: true })).toBeVisible();
   await expect(page.getByText('low Confidence', { exact: true })).toBeVisible();
   await expect(page.locator('[title="1 hypotheses and 2 evidence signals linked"]')).toBeVisible();
+
+  await page.goto(supportSourceUrl);
+  await page.getByLabel('Evidence Validity').selectOption('withdrawn');
+  await page.getByRole('link', { name: /Claims/ }).click();
+  await expect(page.getByText('Support score 0/100')).toBeVisible();
+  await expect(page.getByText('contradicted', { exact: true })).toBeVisible();
+  await page.getByRole('link', { name: /Decisions/ }).click();
+  await expect(page.getByText('Needs Attention:')).toBeVisible();
 });
 
 test('restores a valid backup and replaces the current local workspace', async ({ page }) => {

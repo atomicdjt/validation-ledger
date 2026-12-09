@@ -1,4 +1,6 @@
-import { createRevision, flagDownstreamImpact } from '../services/governance';
+import Dexie from 'dexie';
+import { flagDecisionsForReview, flagDownstreamImpact } from '../services/governance';
+import { hashRevision, buildRevisionHashPayload, findRevisionChainTail } from '../services/integrity';
 import { db } from './db';
 import type { EvidenceSignal, EvidenceRelationship, Source } from './models';
 import { generateId } from '../utils/id';
@@ -39,75 +41,49 @@ export async function updateSourceTextWithEvidenceRevalidation(sourceId: string,
 
 /** Updates evidence using the persisted source as the only provenance authority. */
 export async function updateEvidenceWithCanonicalProvenance(evidenceId: string, updates: Partial<EvidenceSignal>): Promise<void> {
-  const current = await db.evidenceSignals.get(evidenceId);
-  if (!current) throw new Error('Evidence signal not found');
-  const source = await db.sources.get(current.sourceId);
-  if (!source) throw new Error('Evidence source not found');
-  
-  const nextHypothesisId = updates.hypothesisId === undefined ? current.hypothesisId : updates.hypothesisId;
-  if (nextHypothesisId) {
-    const hypothesis = await db.hypotheses.get(nextHypothesisId);
-    if (!hypothesis || hypothesis.projectId !== current.projectId) throw new Error('Evidence must link to a hypothesis in the same project');
-  }
-  
-  const excerpt = typeof updates.exactExcerpt === 'string' ? updates.exactExcerpt : current.exactExcerpt;
-  const provenance = verifyExcerptProvenance(source.rawText, excerpt);
-  const relationship: EvidenceRelationship = nextHypothesisId ? (updates.relationship ?? current.relationship) : 'neutral';
-  
-  const nextState = {
-    ...updates,
-    hypothesisId: nextHypothesisId,
-    relationship,
-    exactExcerpt: provenance.matchedExcerpt ?? excerpt,
-    provenanceState: provenance.state,
-    isDirect: (updates.isDirect ?? current.isDirect) && provenance.state !== 'unverified',
-  };
+  await db.transaction('rw', [db.sources, db.evidenceSignals, db.hypotheses, ...decisionImpactTables()], async () => {
+    const current = await db.evidenceSignals.get(evidenceId);
+    if (!current) throw new Error('Evidence signal not found');
+    const source = await db.sources.get(current.sourceId);
+    if (!source) throw new Error('Evidence source not found');
 
-  const { hashRevision, buildRevisionHashPayload, findRevisionChainTail } = await import('../services/integrity');
-  const previousHash = (await findRevisionChainTail(await db.revisions.where('entityId').equals(evidenceId).toArray()))?.hash ?? '0';
-  
-  const timestamp = Date.now();
-  const payload = buildRevisionHashPayload(
-    'evidence',
-    evidenceId,
-    current.projectId,
-    timestamp,
-    'system',
-    current,
-    { ...current, ...nextState },
-    'Evidence updated',
-    previousHash
-  );
+    const nextHypothesisId = updates.hypothesisId === undefined ? current.hypothesisId : updates.hypothesisId;
+    if (nextHypothesisId) {
+      const hypothesis = await db.hypotheses.get(nextHypothesisId);
+      if (!hypothesis || hypothesis.projectId !== current.projectId) throw new Error('Evidence must link to a hypothesis in the same project');
+    }
 
-  const hash = await hashRevision(payload);
+    const excerpt = typeof updates.exactExcerpt === 'string' ? updates.exactExcerpt : current.exactExcerpt;
+    const provenance = verifyExcerptProvenance(source.rawText, excerpt);
+    const relationship: EvidenceRelationship = nextHypothesisId ? (updates.relationship ?? current.relationship) : 'neutral';
+    const nextState = {
+      ...updates,
+      hypothesisId: nextHypothesisId,
+      relationship,
+      exactExcerpt: provenance.matchedExcerpt ?? excerpt,
+      provenanceState: provenance.state,
+      isDirect: (updates.isDirect ?? current.isDirect) && provenance.state !== 'unverified',
+    };
 
-  const { generateId } = await import('../utils/id');
-  const revision = {
-    id: generateId(),
-    projectId: current.projectId,
-    entityType: 'evidence' as const,
-    entityId: evidenceId,
-    timestamp,
-    actor: 'system',
-    previousState: JSON.stringify(current),
-    newState: JSON.stringify({ ...current, ...nextState }),
-    reason: 'Evidence updated',
-    hash,
-    previousHash,
-  };
+    const history = await db.revisions.where('entityId').equals(evidenceId).toArray();
+    const previousHash = (await Dexie.waitFor(findRevisionChainTail(history)))?.hash ?? '0';
+    const timestamp = Date.now();
+    const updated = { ...current, ...nextState };
+    const reason = 'Evidence updated';
+    const payload = buildRevisionHashPayload('evidence', evidenceId, current.projectId, timestamp, 'system', current, updated, reason, previousHash);
+    const hash = await Dexie.waitFor(hashRevision(payload));
 
-  await db.transaction('rw', [db.sources, db.evidenceSignals, db.hypotheses, db.revisions], async () => {
     await db.evidenceSignals.update(evidenceId, nextState);
-    await db.revisions.add(revision);
+    await db.revisions.add({
+      id: generateId(), projectId: current.projectId, entityType: 'evidence', entityId: evidenceId, timestamp,
+      actor: 'system', previousState: JSON.stringify(current), newState: JSON.stringify(updated), reason, hash, previousHash,
+    });
     await updateHypothesisScoresInTransaction([current.hypothesisId, nextHypothesisId]);
-  });
 
-  if (updates.validityState && updates.validityState !== current.validityState) {
-    if (['superseded', 'contradicted', 'disputed', 'outdated', 'withdrawn', 'unverifiable'].includes(updates.validityState)) {
-      const { flagDownstreamImpact } = await import('../services/governance');
+    if (updates.validityState && updates.validityState !== 'active' && updates.validityState !== current.validityState) {
       await flagDownstreamImpact(evidenceId);
     }
-  }
+  });
 }
 
 
@@ -128,25 +104,46 @@ export async function addAcceptedEvidence(evidence: EvidenceSignal[]): Promise<v
   });
 }
 
+function decisionImpactTables() {
+  return [db.decisions, db.revisions, db.evidenceDecisionLinks, db.hypothesisDecisionLinks];
+}
+
+async function flagRemovalImpact(evidenceIds: string[], hypothesisIds: string[], reason: string): Promise<void> {
+  const evidenceLinks = await db.evidenceDecisionLinks.where('evidenceId').anyOf(evidenceIds).toArray();
+  const hypothesisLinks = await db.hypothesisDecisionLinks.where('hypothesisId').anyOf(hypothesisIds).toArray();
+  const decisionIds = new Set([...evidenceLinks, ...hypothesisLinks].map((link) => link.decisionId));
+  await flagDecisionsForReview(decisionIds, reason);
+}
+
 export async function deleteEvidenceCascade(evidenceId: string): Promise<void> {
-  await db.transaction('rw', [db.evidenceSignals, db.evidenceDecisionLinks], async () => {
+  await db.transaction('rw', [db.evidenceSignals, db.hypotheses, ...decisionImpactTables()], async () => {
+    const signal = await db.evidenceSignals.get(evidenceId);
+    const hypothesisIds = signal?.hypothesisId ? [signal.hypothesisId] : [];
+    await flagRemovalImpact([evidenceId], hypothesisIds, `Upstream evidence ${evidenceId} removed`);
     await db.evidenceDecisionLinks.where('evidenceId').equals(evidenceId).delete();
     await db.evidenceSignals.delete(evidenceId);
+    await updateHypothesisScoresInTransaction(hypothesisIds);
   });
 }
 
 export async function deleteSourceCascade(sourceId: string): Promise<void> {
-  await db.transaction('rw', [db.sources, db.evidenceSignals, db.evidenceDecisionLinks], async () => {
-    const evidenceIds = await db.evidenceSignals.where('sourceId').equals(sourceId).primaryKeys();
-    if (evidenceIds.length > 0) await db.evidenceDecisionLinks.where('evidenceId').anyOf(evidenceIds).delete();
+  await db.transaction('rw', [db.sources, db.evidenceSignals, db.hypotheses, ...decisionImpactTables()], async () => {
+    const signals = await db.evidenceSignals.where('sourceId').equals(sourceId).toArray();
+    const evidenceIds = signals.map((signal) => signal.id);
+    const hypothesisIds = [...new Set(signals.flatMap((signal) => signal.hypothesisId ? [signal.hypothesisId] : []))];
+    await flagRemovalImpact(evidenceIds, hypothesisIds, `Upstream source ${sourceId} removed`);
+    await db.evidenceDecisionLinks.where('evidenceId').anyOf(evidenceIds).delete();
     await db.evidenceSignals.where('sourceId').equals(sourceId).delete();
     await db.sources.delete(sourceId);
+    await updateHypothesisScoresInTransaction(hypothesisIds);
   });
 }
 
 export async function deleteHypothesisCascade(hypothesisId: string): Promise<void> {
-  await db.transaction('rw', [db.hypotheses, db.evidenceSignals, db.hypothesisDecisionLinks], async () => {
-    await db.evidenceSignals.where('hypothesisId').equals(hypothesisId).modify({ hypothesisId: null, relationship: 'neutral' });
+  await db.transaction('rw', [db.hypotheses, db.evidenceSignals, ...decisionImpactTables()], async () => {
+    const evidence = db.evidenceSignals.where('hypothesisId').equals(hypothesisId);
+    await flagRemovalImpact(await evidence.primaryKeys(), [hypothesisId], `Upstream hypothesis ${hypothesisId} removed`);
+    await evidence.modify({ hypothesisId: null, relationship: 'neutral' });
     await db.hypothesisDecisionLinks.where('hypothesisId').equals(hypothesisId).delete();
     await db.hypotheses.delete(hypothesisId);
   });
@@ -174,6 +171,11 @@ export async function deleteProjectCascade(projectId: string): Promise<void> {
       db.decisions,
       db.evidenceDecisionLinks,
       db.hypothesisDecisionLinks,
+      db.assumptions,
+      db.alternatives,
+      db.risks,
+      db.reviews,
+      db.revisions,
     ],
     async () => {
       await Promise.all([
@@ -184,6 +186,11 @@ export async function deleteProjectCascade(projectId: string): Promise<void> {
         db.decisions.where('projectId').equals(projectId).delete(),
         db.evidenceDecisionLinks.where('projectId').equals(projectId).delete(),
         db.hypothesisDecisionLinks.where('projectId').equals(projectId).delete(),
+        db.assumptions.where('projectId').equals(projectId).delete(),
+        db.alternatives.where('projectId').equals(projectId).delete(),
+        db.risks.where('projectId').equals(projectId).delete(),
+        db.reviews.where('projectId').equals(projectId).delete(),
+        db.revisions.where('projectId').equals(projectId).delete(),
       ]);
       await db.projects.delete(projectId);
     },

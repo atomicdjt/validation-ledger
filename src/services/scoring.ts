@@ -2,7 +2,7 @@ import { db } from '../db/db';
 import type { EvidenceSignal, Hypothesis } from '../db/models';
 
 type ScorableEvidence = Pick<EvidenceSignal, 'sourceId' | 'segmentId' | 'classification' | 'isDirect'> &
-  Partial<Pick<EvidenceSignal, 'relationship' | 'provenanceState'>>;
+  Partial<Pick<EvidenceSignal, 'relationship' | 'provenanceState' | 'validityState'>>;
 
 interface Coverage {
   uniqueSources: number;
@@ -58,12 +58,15 @@ function strengthScore(
 }
 
 export function calculateScore(evidence: ReadonlyArray<ScorableEvidence>) {
-  const supporting = evidence.filter((item) => item.relationship === 'supports');
-  const contradicting = evidence.filter((item) => item.relationship === 'contradicts');
-  const neutral = evidence.filter((item) => item.relationship !== 'supports' && item.relationship !== 'contradicts');
+  // Revoked or disputed evidence must not continue supporting a hypothesis.
+  // Pre-validityState records are active for backwards compatibility.
+  const activeEvidence = evidence.filter((item) => item.validityState === undefined || item.validityState === 'active');
+  const supporting = activeEvidence.filter((item) => item.relationship === 'supports');
+  const contradicting = activeEvidence.filter((item) => item.relationship === 'contradicts');
+  const neutral = activeEvidence.filter((item) => item.relationship !== 'supports' && item.relationship !== 'contradicts');
   const supportCoverage = coverageFor(supporting);
   const counterEvidenceCoverage = coverageFor(contradicting);
-  const evidenceQuality = coverageFor(evidence);
+  const evidenceQuality = coverageFor(activeEvidence);
   const supportScore = strengthScore(supporting, 15, 60);
   const counterEvidenceScore = strengthScore(contradicting, 20, 60);
 
@@ -84,6 +87,7 @@ export function calculateScore(evidence: ReadonlyArray<ScorableEvidence>) {
   }
   if (neutral.length > 0) reasons.push(`${neutral.length} neutral or unresolved signal${neutral.length === 1 ? '' : 's'}.`);
   if (evidence.length === 0) reasons.push('No evidence gathered yet.');
+  else if (activeEvidence.length === 0) reasons.push('No active evidence available.');
 
   return {
     score: supportScore,
@@ -103,20 +107,39 @@ export function calculateScore(evidence: ReadonlyArray<ScorableEvidence>) {
   };
 }
 
-export async function analyzeHypothesis(hypothesisId: string): Promise<HypothesisAnalysis> {
-  const hypothesis = await db.hypotheses.get(hypothesisId);
-  if (!hypothesis) throw new Error('Hypothesis not found');
-  const evidence = await db.evidenceSignals.where('hypothesisId').equals(hypothesisId).toArray();
-  const result = calculateScore(evidence);
-
-  if (hypothesis.confidenceScore !== result.score || hypothesis.status !== result.status) {
-    await db.hypotheses.update(hypothesisId, {
-      confidenceScore: result.score,
-      status: result.status,
-      lastReviewed: Date.now(),
-    });
+export function recalculateHypothesisScores(hypotheses: Hypothesis[], evidence: EvidenceSignal[]): Hypothesis[] {
+  const evidenceByHypothesis = new Map<string, EvidenceSignal[]>();
+  for (const signal of evidence) {
+    if (!signal.hypothesisId) continue;
+    const group = evidenceByHypothesis.get(signal.hypothesisId) ?? [];
+    group.push(signal);
+    evidenceByHypothesis.set(signal.hypothesisId, group);
   }
-  return { hypothesisId, ...result };
+
+  return hypotheses.map((hypothesis) => {
+    const { score, status } = calculateScore(evidenceByHypothesis.get(hypothesis.id) ?? []);
+    return score === hypothesis.confidenceScore && status === hypothesis.status
+      ? hypothesis
+      : { ...hypothesis, confidenceScore: score, status };
+  });
+}
+
+export async function analyzeHypothesis(hypothesisId: string): Promise<HypothesisAnalysis> {
+  return db.transaction('rw', [db.hypotheses, db.evidenceSignals], async () => {
+    const hypothesis = await db.hypotheses.get(hypothesisId);
+    if (!hypothesis) throw new Error('Hypothesis not found');
+    const evidence = await db.evidenceSignals.where('hypothesisId').equals(hypothesisId).toArray();
+    const result = calculateScore(evidence);
+
+    if (hypothesis.confidenceScore !== result.score || hypothesis.status !== result.status) {
+      await db.hypotheses.update(hypothesisId, {
+        confidenceScore: result.score,
+        status: result.status,
+        lastReviewed: Date.now(),
+      });
+    }
+    return { hypothesisId, ...result };
+  });
 }
 
 export async function updateAllHypothesisScores(projectId: string): Promise<void> {
