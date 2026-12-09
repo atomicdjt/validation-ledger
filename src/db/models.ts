@@ -45,8 +45,12 @@ export interface EvidenceSignal {
   notes: string;
   createdAt: number;
   provenanceState: ProvenanceState;
-  validityState?: 'active' | 'superseded' | 'disputed' | 'withdrawn' | 'contradicted' | 'outdated' | 'unverifiable';
+  validityState?: typeof EVIDENCE_VALIDITY_STATES[number];
 }
+
+export const EVIDENCE_VALIDITY_STATES = [
+  'active', 'superseded', 'disputed', 'withdrawn', 'contradicted', 'outdated', 'unverifiable',
+] as const;
 
 export type EvidenceRelationship = EvidenceSignal['relationship'];
 export type ProvenanceState = 'exact' | 'normalized' | 'unverified';
