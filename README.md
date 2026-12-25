@@ -135,3 +135,7 @@ The scoring system is intentionally heuristic. It structures judgment; it does n
 
 Validation Ledger is open source under the [MIT License](LICENSE). Copyright © 2026 atomicdjt.
 
+## Browser Compatibility Testing
+
+This project is tested with BrowserStack.
+
