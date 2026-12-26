@@ -1,5 +1,5 @@
 import Dexie from 'dexie';
-import { flagDecisionsForReview, flagDownstreamImpact } from '../services/governance';
+import { flagDecisionsForReview } from '../services/governance';
 import { hashRevision, buildRevisionHashPayload, findRevisionChainTail } from '../services/integrity';
 import { db } from './db';
 import type { EvidenceSignal, EvidenceRelationship, Source } from './models';
@@ -22,7 +22,7 @@ async function updateHypothesisScoresInTransaction(hypothesisIds: Iterable<strin
 
 /** Saves canonical source text and revalidates only that source's evidence and linked hypotheses. */
 export async function updateSourceTextWithEvidenceRevalidation(sourceId: string, rawText: string): Promise<void> {
-  await db.transaction('rw', [db.sources, db.evidenceSignals, db.hypotheses], async () => {
+  await db.transaction('rw', [db.sources, db.evidenceSignals, db.hypotheses, ...decisionImpactTables()], async () => {
     const source = await db.sources.get(sourceId);
     if (!source) throw new Error('Source not found');
     const sourceEvidence = await db.evidenceSignals.where('sourceId').equals(sourceId).toArray();
@@ -34,6 +34,13 @@ export async function updateSourceTextWithEvidenceRevalidation(sourceId: string,
         provenanceState: provenance.state,
         isDirect: signal.isDirect && provenance.state !== 'unverified',
       });
+    }
+    if (rawText !== source.rawText && sourceEvidence.length) {
+      await flagRemovalImpact(
+        sourceEvidence.map((signal) => signal.id),
+        [...new Set(sourceEvidence.flatMap((signal) => signal.hypothesisId ? [signal.hypothesisId] : []))],
+        `Upstream source ${sourceId} changed`
+      );
     }
     await updateHypothesisScoresInTransaction(sourceEvidence.map((signal) => signal.hypothesisId));
   });
@@ -80,8 +87,13 @@ export async function updateEvidenceWithCanonicalProvenance(evidenceId: string, 
     });
     await updateHypothesisScoresInTransaction([current.hypothesisId, nextHypothesisId]);
 
-    if (updates.validityState && updates.validityState !== 'active' && updates.validityState !== current.validityState) {
-      await flagDownstreamImpact(evidenceId);
+    const materialFields = ['hypothesisId', 'relationship', 'exactExcerpt', 'provenanceState', 'isDirect', 'classification', 'confidence', 'validityState'] as const;
+    if (materialFields.some((field) => current[field] !== updated[field])) {
+      await flagRemovalImpact(
+        [evidenceId],
+        [...new Set([current.hypothesisId, nextHypothesisId].filter((id): id is string => Boolean(id)))],
+        `Upstream evidence ${evidenceId} changed`
+      );
     }
   });
 }
