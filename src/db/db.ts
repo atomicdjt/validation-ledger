@@ -1,4 +1,5 @@
 import Dexie, { Table } from 'dexie';
+import { recalculateHypothesisScores } from '../services/scoring';
 import {
   Project,
   Segment,
@@ -102,6 +103,13 @@ export class ValidationLedgerDatabase extends Dexie {
       risks: 'id, projectId, decisionId',
       reviews: 'id, projectId, decisionId',
       revisions: 'id, projectId, entityType, entityId'
+    });
+    this.version(5).upgrade(async (transaction) => {
+      const hypotheses = transaction.table<Hypothesis, string>('hypotheses');
+      const previous = await hypotheses.toArray();
+      const evidence = await transaction.table<EvidenceSignal, string>('evidenceSignals').toArray();
+      const recalculated = recalculateHypothesisScores(previous, evidence);
+      await hypotheses.bulkPut(recalculated.filter((hypothesis, index) => hypothesis !== previous[index]));
     });
   }
 }

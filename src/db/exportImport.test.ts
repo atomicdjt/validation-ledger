@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { db } from './db';
 import { exportDatabase, importDatabase } from './exportImport';
+import { updateEvidenceWithCanonicalProvenance } from './operations';
 import type { Revision } from './models';
 import { buildRevisionHashPayload, hashRevision } from '../services/integrity';
 
@@ -89,6 +90,20 @@ describe('backup validation and atomic restore',()=>{
     await importDatabase(JSON.stringify(backup));
     expect(await db.evidenceSignals.get('e')).toMatchObject({provenanceState:'unverified',isDirect:false});
     expect(await db.hypotheses.get('h')).toMatchObject({confidenceScore:20,status:'weak-evidence'});
+  });
+
+  it('keeps withdrawn evidence and decision review flags through backup and restore', async () => {
+    await importDatabase(JSON.stringify(complete()));
+    await updateEvidenceWithCanonicalProvenance('e', { validityState: 'withdrawn' });
+    const backup = await exportDatabase();
+
+    await db.delete();
+    await db.open();
+    await importDatabase(backup);
+
+    expect(await db.evidenceSignals.get('e')).toMatchObject({ validityState: 'withdrawn' });
+    expect(await db.hypotheses.get('h')).toMatchObject({ confidenceScore: 0, status: 'unvalidated' });
+    expect(await db.decisions.get('d')).toMatchObject({ needsAttention: true });
   });
 
   it('imports a valid current backup with a hash-linked revision chain', async () => {

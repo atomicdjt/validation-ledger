@@ -1,3 +1,4 @@
+import Dexie from 'dexie';
 import { db } from '../db/db';
 import { generateId } from '../utils/id';
 import { hashData, buildRevisionHashPayload, hashRevision, findRevisionChainTail } from './integrity';
@@ -75,15 +76,15 @@ export async function updateDecisionWithGovernance(
   actor: string,
   reason: string
 ): Promise<void> {
-  const release = await acquireLock();
-  try {
+  await db.transaction('rw', [db.decisions, db.revisions], async () => {
     const previous = await db.decisions.get(decisionId);
     if (!previous) throw new Error('Decision not found');
 
     const updated = { ...previous, ...updates };
-    updated.integrityHash = await hashData(updated);
+    updated.integrityHash = await Dexie.waitFor(hashData(updated));
 
-    const previousHash = await previousHashFor(decisionId);
+    const history = await db.revisions.where('entityId').equals(decisionId).toArray();
+    const previousHash = (await Dexie.waitFor(findRevisionChainTail(history)))?.hash ?? '0';
 
     const timestamp = Date.now();
     const payload = buildRevisionHashPayload(
@@ -98,7 +99,7 @@ export async function updateDecisionWithGovernance(
       previousHash
     );
 
-    const hash = await hashRevision(payload);
+    const hash = await Dexie.waitFor(hashRevision(payload));
 
     const revision: Revision = {
       id: generateId(),
@@ -114,13 +115,9 @@ export async function updateDecisionWithGovernance(
       previousHash,
     };
 
-    await db.transaction('rw', [db.decisions, db.revisions], async () => {
-      await db.decisions.update(decisionId, updated);
-      await db.revisions.add(revision);
-    });
-  } finally {
-    release();
-  }
+    await db.decisions.update(decisionId, updated);
+    await db.revisions.add(revision);
+  });
 }
 
 export async function createEntityWithGovernance<T extends { id: string, projectId: string }>(
@@ -292,15 +289,16 @@ export async function flagDownstreamImpact(evidenceId: string): Promise<void> {
   const hLinks = hypothesisId ? await db.hypothesisDecisionLinks.where('hypothesisId').equals(hypothesisId).toArray() : [];
   
   const decisionIds = new Set<string>([...links.map(l => l.decisionId), ...hLinks.map(l => l.decisionId)]);
-  for (const dId of decisionIds) {
-    const decision = await db.decisions.get(dId);
-    if (decision && !decision.needsAttention) {
-      await updateDecisionWithGovernance(
-        dId,
-        { needsAttention: true },
-        'system',
-        `Upstream evidence ${evidenceId} changed status`
-      );
+  await flagDecisionsForReview(decisionIds, `Upstream evidence ${evidenceId} changed status`);
+}
+
+export async function flagDecisionsForReview(decisionIds: Iterable<string>, reason: string): Promise<void> {
+  await db.transaction('rw', [db.decisions, db.revisions], async () => {
+    for (const decisionId of decisionIds) {
+      const decision = await db.decisions.get(decisionId);
+      if (decision && !decision.needsAttention) {
+        await updateDecisionWithGovernance(decisionId, { needsAttention: true }, 'system', reason);
+      }
     }
-  }
+  });
 }
