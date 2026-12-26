@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import Dexie from 'dexie';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { db } from './db';
-import { deleteEvidenceCascade, deleteSourceCascade, deleteHypothesisCascade, deleteProjectCascade, updateEvidenceWithCanonicalProvenance } from './operations';
+import { deleteEvidenceCascade, deleteSourceCascade, deleteHypothesisCascade, deleteProjectCascade, updateEvidenceWithCanonicalProvenance, updateSourceTextWithEvidenceRevalidation } from './operations';
 import { verifyLedgerIntegrity } from '../services/integrity';
 
 async function seed(): Promise<void> {
@@ -122,5 +122,22 @@ describe('deletion invalidates conclusions and retains an auditable flag', () =>
       db.assumptions.count(), db.alternatives.count(), db.risks.count(), db.reviews.count(), db.revisions.count(),
     ]);
     expect(counts).toEqual(Array(13).fill(0));
+  });
+});
+
+describe('material changes invalidate linked decisions', () => {
+  it('flags decisions when the source text changes', async () => {
+    await updateSourceTextWithEvidenceRevalidation('src', 'Replacement text');
+    expect(await db.evidenceSignals.get('ev')).toMatchObject({ provenanceState: 'unverified' });
+    expect(await db.decisions.get('dec')).toMatchObject({ needsAttention: true });
+    expect(await verifyLedgerIntegrity()).toMatchObject({ valid: true });
+  });
+
+  it('flags decisions when evidence is reassigned or made neutral', async () => {
+    await updateEvidenceWithCanonicalProvenance('ev', { hypothesisId: null });
+    expect(await db.evidenceSignals.get('ev')).toMatchObject({ hypothesisId: null, relationship: 'neutral' });
+    expect(await db.hypotheses.get('hyp')).toMatchObject({ confidenceScore: 0, status: 'unvalidated' });
+    expect(await db.decisions.get('dec')).toMatchObject({ needsAttention: true });
+    expect(await verifyLedgerIntegrity()).toMatchObject({ valid: true });
   });
 });
